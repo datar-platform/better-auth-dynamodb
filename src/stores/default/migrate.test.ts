@@ -194,6 +194,34 @@ describe("migrateKeys", () => {
     expect(report.markersCreated).toBe(0);
   });
 
+  it("writes migrated rows into byType shards when typeShards is set", async () => {
+    for (let i = 0; i < 20; i++) {
+      fake.seed(
+        legacyRow("user", { id: `u_${i}`, email: `u${i}@example.com` }),
+      );
+    }
+
+    const report = await migrate(fake, { typeShards: 4 });
+    expect(report.migrated).toBe(20);
+    const partitions = new Set(
+      fake.rowsWithPrefix("E#").map((r) => String(r.__ba_tpk)),
+    );
+    expect(partitions.size).toBeGreaterThan(1);
+    for (const p of partitions) expect(p).toMatch(/^user#[0-3]$/);
+  });
+
+  it("rejects invalid typeShards values", async () => {
+    await expect(migrate(fake, { typeShards: Number.NaN })).rejects.toThrow(
+      /typeShards/,
+    );
+  });
+
+  it("rejects typeShards above the 64 cap", async () => {
+    await expect(migrate(fake, { typeShards: 65 })).rejects.toThrow(
+      /typeShards/,
+    );
+  });
+
   it("needs a client to talk to", async () => {
     await expect(migrateKeys({ tableName: "t", indexMap })).rejects.toThrow(
       /documentClient/,

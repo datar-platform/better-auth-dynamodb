@@ -35,10 +35,12 @@ import {
   encodeLookupQuery,
   PK,
   primaryKey,
+  resolveTypeShards,
   REVISION,
   stripReserved,
   TYPE_INDEX,
   TYPE_PK,
+  typePartitions,
   uniqueMarkerKey,
 } from "./key-codec";
 import { generateSchemaFile } from "./schema";
@@ -56,7 +58,19 @@ const MAX_WRITE_ATTEMPTS = 3;
 /** Default cap on pages drained for one logical query. */
 const DEFAULT_MAX_PAGES = 25;
 
+/** Max concurrent shard queries when counting a sharded `byType` index. */
+const COUNT_CONCURRENCY = 8;
+
 export interface SingleTableStoreOptions {
+  /**
+   * Number of partitions the `byType` index spreads each model across.
+   * Default `1`. Raise it when sustained write volume on one model (sessions
+   * are the usual one) approaches a single index partition's throughput. Safe
+   * to turn on for a table that already holds data without a migration;
+   * lowering it again hides rows written under the higher setting from model
+   * scans and native `count`.
+   */
+  typeShards?: number;
   /** DynamoDB table name. Falls back to `DYNAMODB_TABLE_NAME`, then `"better-auth"`. */
   tableName?: string;
   /** AWS region (passed to the DynamoDB client). */
@@ -124,6 +138,7 @@ export function createSingleTableStore(
       { marshallOptions: { removeUndefinedValues: true } },
     );
   const indexMap = opts.indexMap;
+  const typeShards = resolveTypeShards(opts.typeShards);
   const assignment: SlotAssignment = assignSlots(indexMap);
   const atomicUniqueness = opts.atomicUniqueness ?? true;
   const maxPages = opts.maxPages ?? DEFAULT_MAX_PAGES;
@@ -406,7 +421,7 @@ export function createSingleTableStore(
       TableName: tableName,
       Item: {
         ...item,
-        ...encodeKeys(model, item, indexMap, assignment),
+        ...encodeKeys(model, item, indexMap, assignment, typeShards),
         ...ttlAttributesFor(model, item),
         [REVISION]: randomUUID(),
       },
@@ -511,7 +526,13 @@ export function createSingleTableStore(
                   TableName: tableName,
                   Item: {
                     ...merged,
-                    ...encodeKeys(model, merged, indexMap, assignment),
+                    ...encodeKeys(
+                      model,
+                      merged,
+                      indexMap,
+                      assignment,
+                      typeShards,
+                    ),
                     ...ttlAttributesFor(model, merged),
                     [REVISION]: randomUUID(),
                   },
@@ -618,7 +639,13 @@ export function createSingleTableStore(
                     TableName: tableName,
                     Item: {
                       ...merged,
-                      ...encodeKeys(model, merged, indexMap, assignment),
+                      ...encodeKeys(
+                        model,
+                        merged,
+                        indexMap,
+                        assignment,
+                        typeShards,
+                      ),
                       ...ttlAttributesFor(model, merged),
                       [REVISION]: randomUUID(),
                     },
@@ -703,16 +730,49 @@ export function createSingleTableStore(
     },
 
     async listByType({ model, cursor }): Promise<QueryPage> {
-      const { items, cursor: next } = await query(
-        {
-          IndexName: TYPE_INDEX,
-          KeyConditionExpression: "#tpk = :tpk",
-          ExpressionAttributeNames: { "#tpk": TYPE_PK },
-          ExpressionAttributeValues: { ":tpk": model },
-        },
-        cursor,
-      );
-      return { items, cursor: next };
+      const parts = typePartitions(model, typeShards);
+      if (parts.length === 1) {
+        const { items, cursor: next } = await query(
+          {
+            IndexName: TYPE_INDEX,
+            KeyConditionExpression: "#tpk = :tpk",
+            ExpressionAttributeNames: { "#tpk": TYPE_PK },
+            ExpressionAttributeValues: { ":tpk": parts[0] },
+          },
+          cursor,
+        );
+        return { items, cursor: next };
+      }
+
+      // The cursor walks the partitions in order: `{ shard, key }`. Empty
+      // partitions (such as the legacy unsharded partition once drained) are
+      // skipped so they do not burn the caller's `maxPages` budget.
+      const pos = (cursor as { shard: number; key?: unknown } | undefined) ?? {
+        shard: 0,
+      };
+      let shard = pos.shard;
+      let key = pos.key;
+      while (shard < parts.length) {
+        const { items, cursor: next } = await query(
+          {
+            IndexName: TYPE_INDEX,
+            KeyConditionExpression: "#tpk = :tpk",
+            ExpressionAttributeNames: { "#tpk": TYPE_PK },
+            ExpressionAttributeValues: { ":tpk": parts[shard] },
+          },
+          key,
+        );
+        if (next) return { items, cursor: { shard, key: next } };
+        shard++;
+        key = undefined;
+        if (items.length > 0) {
+          return {
+            items,
+            cursor: shard < parts.length ? { shard } : undefined,
+          };
+        }
+      }
+      return { items: [], cursor: undefined };
     },
 
     async count({ model, index, key }) {
@@ -720,7 +780,7 @@ export function createSingleTableStore(
       // over-report a model whose rows expire logically. Fall back to draining.
       if (modelHasTtl(model)) return null;
 
-      let base: Parameters<typeof query>[0];
+      const queries: Parameters<typeof query>[0][] = [];
       if (index && key) {
         const lookup = encodeLookupQuery(
           model,
@@ -729,35 +789,55 @@ export function createSingleTableStore(
           indexMap,
           assignment,
         );
-        base = {
+        queries.push({
           IndexName: lookup.indexName,
           KeyConditionExpression: "#pk = :pk",
           ExpressionAttributeNames: { "#pk": lookup.pkAttr },
           ExpressionAttributeValues: { ":pk": lookup.pkValue },
-        };
+        });
       } else {
-        base = {
-          IndexName: TYPE_INDEX,
-          KeyConditionExpression: "#tpk = :tpk",
-          ExpressionAttributeNames: { "#tpk": TYPE_PK },
-          ExpressionAttributeValues: { ":tpk": model },
-        };
-      }
-      let total = 0;
-      let cursor: unknown = undefined;
-      let pages = 0;
-      do {
-        const page = await query(base, cursor, true);
-        total += page.count;
-        cursor = page.cursor;
-        if (++pages >= maxPages && cursor) {
-          throw new DynamoDBAdapterError(
-            `better-auth-dynamodb: counting "${model}" exceeded maxPages ` +
-              `(${maxPages}) with more pages remaining. Raise maxPages or ` +
-              `narrow the query — returning a partial count would be wrong.`,
-          );
+        // One query per `byType` partition; the counts add up.
+        for (const part of typePartitions(model, typeShards)) {
+          queries.push({
+            IndexName: TYPE_INDEX,
+            KeyConditionExpression: "#tpk = :tpk",
+            ExpressionAttributeNames: { "#tpk": TYPE_PK },
+            ExpressionAttributeValues: { ":tpk": part },
+          });
         }
-      } while (cursor);
+      }
+      // Allow one base query per extra shard partition on top of `maxPages`, so
+      // raising `typeShards` never trips `maxPages` on an empty or small model.
+      const pageLimit = maxPages + (queries.length - 1);
+      let pages = 0;
+
+      const countPartition = async (
+        base: Parameters<typeof query>[0],
+      ): Promise<number> => {
+        let subtotal = 0;
+        let cursor: unknown = undefined;
+        do {
+          if (pages >= pageLimit) {
+            throw new DynamoDBAdapterError(
+              `better-auth-dynamodb: counting "${model}" exceeded maxPages ` +
+                `(${pageLimit}) with more pages remaining. Raise maxPages or ` +
+                `narrow the query — returning a partial count would be wrong.`,
+            );
+          }
+          pages++;
+          const page = await query(base, cursor, true);
+          subtotal += page.count;
+          cursor = page.cursor;
+        } while (cursor);
+        return subtotal;
+      };
+
+      let total = 0;
+      for (let i = 0; i < queries.length; i += COUNT_CONCURRENCY) {
+        const batch = queries.slice(i, i + COUNT_CONCURRENCY);
+        const counts = await Promise.all(batch.map(countPartition));
+        for (const c of counts) total += c;
+      }
       return total;
     },
 

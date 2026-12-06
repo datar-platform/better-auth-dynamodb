@@ -15,6 +15,7 @@ import {
 } from "./pagination";
 import { planQuery } from "./planner";
 import { deriveIndexMap } from "./stores/default/derive-index-map";
+import { resolveTypeShards } from "./stores/default/key-codec";
 import { createSingleTableStore } from "./stores/default/single-table-store";
 
 /**
@@ -62,6 +63,9 @@ export const dynamoAdapter = (
     adapter: ({ schema, debugLog, getDefaultModelName, getFieldName }) => {
       const indexMap = config.indexMap ?? deriveIndexMap(schema);
       const maxPages = config.maxPages ?? DEFAULT_MAX_PAGES;
+      const typeShards = config.store
+        ? 1
+        : resolveTypeShards(config.typeShards);
       const store: DynamoStore =
         config.store ??
         createSingleTableStore({
@@ -72,6 +76,7 @@ export const dynamoAdapter = (
           atomicUniqueness: config.atomicUniqueness,
           maxPages,
           pageSize: config.pageSize,
+          typeShards,
           ttl: config.ttl,
           indexMap,
         });
@@ -117,9 +122,13 @@ export const dynamoAdapter = (
                 `\`unsafeAllowScan: true\` to accept the cost.`,
             );
           }
+          // When sharding `byType`, allow one extra page per shard so crossing
+          // shard boundaries does not eat into `maxPages`.
+          const listMaxPages =
+            typeShards > 1 ? maxPages + typeShards : maxPages;
           candidates = await drainPages(
             (cursor) => store.listByType({ model, cursor }),
-            maxPages,
+            listMaxPages,
             `model scan of "${model}"`,
           );
         }

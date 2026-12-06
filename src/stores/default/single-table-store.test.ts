@@ -365,3 +365,48 @@ describe("transaction limits", () => {
     await expect(s.put("wide", row)).rejects.toThrow(/100-action limit/);
   });
 });
+
+describe("sharded byType index", () => {
+  it("spreads a model's rows across partitions", async () => {
+    const fake = createFakeDynamo();
+    const s = store(fake, { typeShards: 4 });
+    for (let i = 0; i < 40; i++) {
+      await s.put("audit", { id: `a_${i}`, userId: "u_1", createdAt: i });
+    }
+
+    const partitions = new Set(
+      fake.rowsWithPrefix("E#").map((r) => r.__ba_tpk as string),
+    );
+    expect(partitions.size).toBeGreaterThan(1);
+    for (const p of partitions) expect(p).toMatch(/^audit#[0-3]$/);
+  });
+
+  it("keeps the bare model name when unsharded, so existing tables are unaffected", async () => {
+    const fake = createFakeDynamo();
+    await store(fake).put("audit", { id: "a_1", userId: "u_1" });
+    expect(fake.rowsWithPrefix("E#")[0]!.__ba_tpk).toBe("audit");
+  });
+
+  it("rejects typeShards values that are not integers from 1 to 64", () => {
+    const fake = createFakeDynamo();
+    for (const bad of [
+      0,
+      -2,
+      1.5,
+      65,
+      1000,
+      Number.NaN,
+      Number.POSITIVE_INFINITY,
+    ]) {
+      expect(() => store(fake, { typeShards: bad })).toThrow(
+        DynamoDBAdapterError,
+      );
+    }
+  });
+
+  it("accepts typeShards at the bounds, 1 and 64", () => {
+    const fake = createFakeDynamo();
+    expect(() => store(fake, { typeShards: 1 })).not.toThrow();
+    expect(() => store(fake, { typeShards: 64 })).not.toThrow();
+  });
+});

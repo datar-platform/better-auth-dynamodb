@@ -53,6 +53,61 @@ const MAX_SORT_KEY_BYTES = 1024;
  */
 const MAX_VALUE_COMPONENT_BYTES = 256;
 
+/**
+ * Upper bound for `typeShards`. Every model scan and native `count` queries
+ * each shard plus the legacy partition, so read cost grows with the shard
+ * count. 64 shards lift the `byType` write ceiling to roughly 64,000 WCU/s,
+ * far past what one table usually needs.
+ */
+export const MAX_TYPE_SHARDS = 64;
+
+/**
+ * Validate and normalize `typeShards`. Rejects non-integers, `NaN`, `Infinity`,
+ * values below `1` and values above `MAX_TYPE_SHARDS` rather than silently
+ * producing broken partition keys or runaway read fan-out.
+ */
+export function resolveTypeShards(value?: number): number {
+  if (value === undefined) return 1;
+  if (
+    typeof value !== "number" ||
+    !Number.isInteger(value) ||
+    value < 1 ||
+    value > MAX_TYPE_SHARDS
+  ) {
+    throw new DynamoDBAdapterError(
+      `better-auth-dynamodb: typeShards must be an integer from 1 to ${MAX_TYPE_SHARDS}, got ${String(value)}.`,
+    );
+  }
+  return value;
+}
+
+/**
+ * Partition value for the `byType` index. With one shard (the default) it is
+ * the bare model name, exactly as before, so existing tables are unaffected.
+ * With N shards a row goes to `model#<n>`, chosen from a stable hash of its id,
+ * so write load spreads across N index partitions instead of one.
+ */
+export function typePartition(
+  model: string,
+  id: string,
+  shards: number,
+): string {
+  if (shards <= 1) return model;
+  const n = createHash("sha256").update(id).digest().readUInt32BE(0) % shards;
+  return `${model}#${n}`;
+}
+
+/**
+ * Every `byType` partition a model's rows can live in. When sharded, the bare
+ * model name is included as a "legacy" partition so rows written before
+ * sharding was switched on are still listed and counted without a migration.
+ * New writes never go there; a row that is updated moves to its shard.
+ */
+export function typePartitions(model: string, shards: number): string[] {
+  if (shards <= 1) return [model];
+  return [model, ...Array.from({ length: shards }, (_, n) => `${model}#${n}`)];
+}
+
 export const gsiName = (slot: number): string => `lookup${slot}`;
 export const gsiPk = (slot: number): string => `__ba_g${slot}pk`;
 export const gsiSk = (slot: number): string => `__ba_g${slot}sk`;
@@ -194,11 +249,12 @@ export function encodeKeys(
   item: StoreItem,
   indexMap: IndexMap,
   assignment: SlotAssignment,
+  typeShards = 1,
 ): StoreItem {
   const id = String(item.id);
   const keys: StoreItem = {
     ...primaryKey(model, id),
-    [TYPE_PK]: model,
+    [TYPE_PK]: typePartition(model, id, typeShards),
     // Deliberately *not* length-prefixed: this sort key exists to order a
     // model's rows by creation time, and a byte-length prefix would sort
     // lexicographically by length instead of chronologically. It is never used
