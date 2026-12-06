@@ -1,5 +1,16 @@
 # @datar-platform/better-auth-dynamodb
 
+## 0.3.0
+
+- New `typeShards` option (default `1`, no change). Every row of a model used
+  to share one `byType` index partition, so sustained writes to a busy model
+  such as `session` were capped at one index partition's throughput. With
+  `typeShards: N` that load spreads over N partitions. N must be an integer
+  from 1 to 64, since every model scan and native `count` queries each shard.
+- Turning it on needs no migration: rows written earlier stay listed and
+  counted and move to their shard when next written. Lowering it again hides
+  rows written under the higher setting from model scans and native `count`.
+
 ## 0.2.2
 
 Documentation only — no runtime change.

@@ -217,20 +217,21 @@ or omit it to auto-derive from the schema.
 
 ## Configuration
 
-| Option             | Default                               | Description                                                                                                                 |
-| ------------------ | ------------------------------------- | --------------------------------------------------------------------------------------------------------------------------- |
-| `store`            | built-in single-table store           | Storage backend (`DynamoStore`).                                                                                            |
-| `indexMap`         | derived from schema                   | Access-pattern map.                                                                                                         |
-| `tableName`        | `DYNAMODB_TABLE_NAME` → `better-auth` | Table name (built-in store).                                                                                                |
-| `region`           | SDK default                           | AWS region (built-in store).                                                                                                |
-| `endpoint`         | SDK default                           | Endpoint override for DynamoDB Local / LocalStack, e.g. `http://localhost:8000` (built-in store).                           |
-| `documentClient`   | created internally                    | Pre-built `DynamoDBDocumentClient`. Preferred in production, so your app owns credentials, region, middleware, and tracing. |
-| `atomicUniqueness` | `true`                                | Enforce `unique` fields with transactional marker rows.                                                                     |
-| `ttl`              | disabled                              | Adapter-managed DynamoDB TTL, e.g. `{ defaultField: "expiresAt" }`.                                                         |
-| `maxPages`         | `25`                                  | Cap on pages drained per query. Throws at the cap rather than returning a partial result.                                   |
-| `pageSize`         | SDK default                           | Per-request DynamoDB `Limit`. Changes request sizing only, not logical results.                                             |
-| `unsafeAllowScan`  | `false`                               | Allow queries no index can serve, which read every row of the model and filter in memory.                                   |
-| `debugLogs`        | `false`                               | Better Auth debug logging.                                                                                                  |
+| Option             | Default                               | Description                                                                                                                                                                    |
+| ------------------ | ------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `store`            | built-in single-table store           | Storage backend (`DynamoStore`).                                                                                                                                               |
+| `indexMap`         | derived from schema                   | Access-pattern map.                                                                                                                                                            |
+| `tableName`        | `DYNAMODB_TABLE_NAME` → `better-auth` | Table name (built-in store).                                                                                                                                                   |
+| `region`           | SDK default                           | AWS region (built-in store).                                                                                                                                                   |
+| `endpoint`         | SDK default                           | Endpoint override for DynamoDB Local / LocalStack, e.g. `http://localhost:8000` (built-in store).                                                                              |
+| `documentClient`   | created internally                    | Pre-built `DynamoDBDocumentClient`. Preferred in production, so your app owns credentials, region, middleware, and tracing.                                                    |
+| `atomicUniqueness` | `true`                                | Enforce `unique` fields with transactional marker rows.                                                                                                                        |
+| `ttl`              | disabled                              | Adapter-managed DynamoDB TTL, e.g. `{ defaultField: "expiresAt" }`.                                                                                                            |
+| `maxPages`         | `25`                                  | Cap on pages drained per query. Throws at the cap rather than returning a partial result.                                                                                      |
+| `pageSize`         | SDK default                           | Per-request DynamoDB `Limit`. Changes request sizing only, not logical results.                                                                                                |
+| `typeShards`       | `1`                                   | Spreads each model's `byType` index rows over this many partitions (1 to 64), to avoid a write hot spot on busy models such as `session`. Safe to enable on a populated table. |
+| `unsafeAllowScan`  | `false`                               | Allow queries no index can serve, which read every row of the model and filter in memory.                                                                                      |
+| `debugLogs`        | `false`                               | Better Auth debug logging.                                                                                                                                                     |
 
 ## Notes & limitations
 
@@ -253,6 +254,15 @@ or omit it to auto-derive from the schema.
 - Key values longer than 256 bytes are SHA-256 hashed into the key. Lookups are
   unaffected — both sides hash identically — but a key is no longer always
   readable as plain text when debugging.
+- By default (`typeShards: 1`), every row of a model shares one `byType` GSI
+  partition, which caps sustained writes on a single model (typically
+  `session`) at one GSI partition's ~1,000 WCU/s. Setting `typeShards: 8` or
+  `16` spreads writes across partitions evenly with no write-cost overhead and
+  requires no table change or migration — existing rows stay visible and move
+  to their shard when next written. You can raise `typeShards` further later,
+  but do not lower it again: rows written under the higher count would be
+  hidden from model scans and native `count`. The maximum is `64`: every model
+  scan and native `count` queries each shard, so read cost grows with it.
 
 ## License
 
