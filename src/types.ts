@@ -171,6 +171,18 @@ export interface DynamoAdapterConfig {
    * is still drained up to `maxPages`, so this changes request sizing only.
    */
   pageSize?: number;
+  /**
+   * Spread each model's `byType` index rows across this many partitions (used
+   * only by the built-in store). Default `1`, which is the previous behaviour.
+   * Raise it when sustained writes to one model, usually `session`, approach a
+   * single index partition's throughput. Safe to turn on for a table that
+   * already holds data: existing rows stay listed and counted, and move to
+   * their shard the next time they are written. Lowering it again hides rows
+   * written under the higher setting from model scans and native `count`.
+   * Must be an integer from 1 to 64; each model scan and native `count`
+   * queries every shard, so higher values cost more on reads.
+   */
+  typeShards?: number;
   /** Adapter-managed DynamoDB TTL. Omit (or `false`) to disable entirely. */
   ttl?: TtlOptions | false;
   /**
